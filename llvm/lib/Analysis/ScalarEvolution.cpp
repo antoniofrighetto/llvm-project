@@ -9809,7 +9809,7 @@ static Constant *EvaluateExpression(Value *V, const Loop *L,
   // couldn't compute the evolution of this particular PHI last time.
   if (isa<PHINode>(I)) return nullptr;
 
-  std::vector<Constant*> Operands(I->getNumOperands());
+  SmallVector<Constant *, 4> Operands(I->getNumOperands());
 
   for (unsigned i = 0, e = I->getNumOperands(); i != e; ++i) {
     Instruction *Operand = dyn_cast<Instruction>(I->getOperand(i));
@@ -9819,8 +9819,8 @@ static Constant *EvaluateExpression(Value *V, const Loop *L,
       continue;
     }
     Constant *C = EvaluateExpression(Operand, L, Vals, DL, TLI);
-    Vals[Operand] = C;
     if (!C) return nullptr;
+    Vals[Operand] = C;
     Operands[i] = C;
   }
 
@@ -9884,7 +9884,13 @@ ScalarEvolution::getConstantEvolutionLoopExitValue(PHINode *PN,
   if (!CurrentIterVals.count(PN))
     return RetVal = nullptr;
 
-  Value *BEValue = PN->getIncomingValueForBlock(Latch);
+  SmallVector<std::pair<PHINode *, Value *>, 8> PHIsToCompute;
+  for (const auto &Entry : CurrentIterVals) {
+    auto *PHI = dyn_cast<PHINode>(Entry.first);
+    if (!PHI || PHI->getParent() != Header)
+      continue;
+    PHIsToCompute.push_back({PHI, PHI->getIncomingValueForBlock(Latch)});
+  }
 
   // Execute the loop symbolically to determine the exit value.
   assert(BEs.getActiveBits() < CHAR_BIT * sizeof(unsigned) &&
@@ -9893,40 +9899,24 @@ ScalarEvolution::getConstantEvolutionLoopExitValue(PHINode *PN,
   unsigned NumIterations = BEs.getZExtValue(); // must be in range
   unsigned IterationNum = 0;
   const DataLayout &DL = getDataLayout();
+  DenseMap<Instruction *, Constant *> NextIterVals;
   for (; ; ++IterationNum) {
     if (IterationNum == NumIterations)
       return RetVal = CurrentIterVals[PN];  // Got exit value!
 
     // Compute the value of the PHIs for the next iteration.
     // EvaluateExpression adds non-phi values to the CurrentIterVals map.
-    DenseMap<Instruction *, Constant *> NextIterVals;
-    Constant *NextPHI =
-        EvaluateExpression(BEValue, L, CurrentIterVals, DL, &TLI);
-    if (!NextPHI)
-      return nullptr;        // Couldn't evaluate!
-    NextIterVals[PN] = NextPHI;
+    NextIterVals.clear();
 
-    bool StoppedEvolving = NextPHI == CurrentIterVals[PN];
+    bool StoppedEvolving = true;
+    for (const auto &[PHI, BEValue] : PHIsToCompute) {
+      Constant *NextPHI =
+          EvaluateExpression(BEValue, L, CurrentIterVals, DL, &TLI);
+      NextIterVals[PHI] = NextPHI;
+      if (PHI == PN && !NextPHI)
+        return nullptr;
 
-    // Also evaluate the other PHI nodes.  However, we don't get to stop if we
-    // cease to be able to evaluate one of them or if they stop evolving,
-    // because that doesn't necessarily prevent us from computing PN.
-    SmallVector<std::pair<PHINode *, Constant *>, 8> PHIsToCompute;
-    for (const auto &I : CurrentIterVals) {
-      PHINode *PHI = dyn_cast<PHINode>(I.first);
-      if (!PHI || PHI == PN || PHI->getParent() != Header) continue;
-      PHIsToCompute.emplace_back(PHI, I.second);
-    }
-    // We use two distinct loops because EvaluateExpression may invalidate any
-    // iterators into CurrentIterVals.
-    for (const auto &I : PHIsToCompute) {
-      PHINode *PHI = I.first;
-      Constant *&NextPHI = NextIterVals[PHI];
-      if (!NextPHI) {   // Not already computed.
-        Value *BEValue = PHI->getIncomingValueForBlock(Latch);
-        NextPHI = EvaluateExpression(BEValue, L, CurrentIterVals, DL, &TLI);
-      }
-      if (NextPHI != I.second)
+      if (NextPHI != CurrentIterVals.lookup(PHI))
         StoppedEvolving = false;
     }
 
@@ -9949,19 +9939,52 @@ const SCEV *ScalarEvolution::computeExitCountExhaustively(const Loop *L,
   // That's the only form we support here.
   if (PN->getNumIncomingValues() != 2) return getCouldNotCompute();
 
-  DenseMap<Instruction *, Constant *> CurrentIterVals;
   BasicBlock *Header = L->getHeader();
   assert(PN->getParent() == Header && "Can't evaluate PHI not in loop header!");
 
   BasicBlock *Latch = L->getLoopLatch();
   assert(Latch && "Should follow from NumIncomingValues == 2!");
 
-  for (PHINode &PHI : Header->phis()) {
-    if (auto *StartCST = getOtherIncomingValue(&PHI, Latch))
-      CurrentIterVals[&PHI] = StartCST;
+  SmallPtrSet<PHINode *, 8> ClosurePNs;
+  {
+    SmallVector<Value *, 16> Worklist;
+    SmallPtrSet<Value *, 16> Visited;
+    Worklist.emplace_back(Cond);
+    while (!Worklist.empty()) {
+      Value *V = Worklist.pop_back_val();
+      if (!Visited.insert(V).second)
+        continue;
+
+      Instruction *I = dyn_cast<Instruction>(V);
+      if (!I || !L->contains(I))
+        continue;
+
+      if (PHINode *PHI = dyn_cast<PHINode>(I)) {
+        if (PHI->getParent() == Header) {
+          ClosurePNs.insert(PHI);
+          Worklist.emplace_back(PHI->getIncomingValueForBlock(Latch));
+        }
+        continue;
+      }
+
+      for (Value *Op : I->operands())
+        Worklist.emplace_back(Op);
+    }
+  }
+
+  assert(ClosurePNs.count(PN) && "PN should be reachable from Cond.");
+
+  DenseMap<Instruction *, Constant *> CurrentIterVals;
+  for (PHINode *PHI : ClosurePNs) {
+    if (auto *StartCST = getOtherIncomingValue(PHI, Latch))
+      CurrentIterVals[PHI] = StartCST;
   }
   if (!CurrentIterVals.count(PN))
     return getCouldNotCompute();
+
+  SmallVector<std::pair<PHINode *, Value *>, 8> PHIsToCompute;
+  for (PHINode *PHI : ClosurePNs)
+    PHIsToCompute.emplace_back(PHI, PHI->getIncomingValueForBlock(Latch));
 
   // Okay, we find a PHI node that defines the trip count of this loop.  Execute
   // the loop symbolically to determine when the condition gets a value of
@@ -9969,6 +9992,7 @@ const SCEV *ScalarEvolution::computeExitCountExhaustively(const Loop *L,
   unsigned MaxIterations =
       Opts.scalar_evolution_max_iterations; // Limit analysis.
   const DataLayout &DL = getDataLayout();
+  DenseMap<Instruction *, Constant *> NextIterVals;
   for (unsigned IterationNum = 0; IterationNum != MaxIterations;++IterationNum){
     auto *CondVal = dyn_cast_or_null<ConstantInt>(
         EvaluateExpression(Cond, L, CurrentIterVals, DL, &TLI));
@@ -9982,24 +10006,11 @@ const SCEV *ScalarEvolution::computeExitCountExhaustively(const Loop *L,
     }
 
     // Update all the PHI nodes for the next iteration.
-    DenseMap<Instruction *, Constant *> NextIterVals;
+    NextIterVals.clear();
 
-    // Create a list of which PHIs we need to compute. We want to do this before
-    // calling EvaluateExpression on them because that may invalidate iterators
-    // into CurrentIterVals.
-    SmallVector<PHINode *, 8> PHIsToCompute;
-    for (const auto &I : CurrentIterVals) {
-      PHINode *PHI = dyn_cast<PHINode>(I.first);
-      if (!PHI || PHI->getParent() != Header) continue;
-      PHIsToCompute.push_back(PHI);
-    }
-    for (PHINode *PHI : PHIsToCompute) {
-      Constant *&NextPHI = NextIterVals[PHI];
-      if (NextPHI) continue;    // Already computed!
+    for (const auto &[PHI, BEValue] : PHIsToCompute)
+      NextIterVals[PHI] = EvaluateExpression(BEValue, L, CurrentIterVals, DL, &TLI);
 
-      Value *BEValue = PHI->getIncomingValueForBlock(Latch);
-      NextPHI = EvaluateExpression(BEValue, L, CurrentIterVals, DL, &TLI);
-    }
     CurrentIterVals.swap(NextIterVals);
   }
 
